@@ -1,0 +1,272 @@
+# Package iTunes-Fernbedienung 1.2.0
+# Braucht: media_player.itunes (Host WINDOWS_IP). OwnTone ist nur noch der Rueckfall.
+sensor:
+  - platform: rest
+    name: iTunes Playlists
+    unique_id: itunes_playlists
+    resource: http://WINDOWS_IP:8181/ordner
+    scan_interval: 120
+    timeout: 30
+    value_template: "{{ value_json.count | default(0) }}"
+    json_attributes:
+      - folders
+
+# Speichert die Timerliste der Karte. Ueberlebt einen Neustart von Home Assistant.
+# Ein Timer: id, zeit "07:00", tage (0 = Montag, leer = einmalig), playlist (Kennung,
+# leer = weiterspielen), titel, lautsprecher (Entitaeten, leer = wie zuletzt),
+# lautstaerke in Prozent, aktiv
+template:
+  - triggers:
+      - trigger: event
+        event_type: itunes_timer_liste
+    sensor:
+      - name: iTunes Timer
+        unique_id: itunes_timer
+        icon: mdi:alarm
+        state: "{{ trigger.event.data.timers | selectattr('aktiv') | list | count }}"
+        attributes:
+          timers: "{{ trigger.event.data.timers }}"
+
+timer:
+  itunes_sleep:
+    name: iTunes Sleep
+    icon: mdi:sleep
+    restore: true
+
+input_number:
+  itunes_sleep_lautstaerke:
+    name: iTunes Lautstaerke vor dem Ausblenden
+    min: 0
+    max: 100
+    step: 1
+    unit_of_measurement: "%"
+
+script:
+  itunes_timer_speichern:
+    alias: iTunes Timerliste speichern
+    mode: queued
+    fields:
+      timers:
+        description: Vollstaendige Liste aller Timer
+        required: true
+        selector:
+          object:
+    sequence:
+      - event: itunes_timer_liste
+        event_data:
+          timers: "{{ timers }}"
+
+  itunes_abspielen:
+    alias: iTunes Musik starten
+    mode: restart
+    fields:
+      playlist:
+        description: Kennung der Playlist, leer spielt weiter
+        selector:
+          text:
+      lautsprecher:
+        description: Liste der Lautsprecher-Entitaeten, leer laesst die Auswahl
+        selector:
+          object:
+      lautstaerke:
+        description: Lautstaerke in Prozent
+        selector:
+          number:
+            min: 1
+            max: 100
+    sequence:
+      - variables:
+          gewaehlt: "{{ lautsprecher | default([], true) }}"
+          pegel: "{{ (lautstaerke | default(30, true) | float(30)) / 100 }}"
+          # Nur Lautsprecher derselben Art ausschalten: direkt in iTunes oder in OwnTone
+          uebrige: >-
+            {% set namen = gewaehlt | map('state_attr', 'friendly_name') | select('string') | list %}
+            {% set ns = namespace(l=[]) %}
+            {% for muster in ['^OwnTone output', '.* AirTunes Speaker$'] if namen | select('match', muster) | list %}
+            {% set ns.l = ns.l + (states.media_player | selectattr('state', 'eq', 'on')
+               | selectattr('name', 'match', muster)
+               | map(attribute='entity_id') | reject('in', gewaehlt) | list) %}
+            {% endfor %}
+            {{ ns.l }}
+      # Ein laufender Sleep-Timer soll die neue Musik nicht wieder anhalten
+      - action: script.itunes_sleep_abbrechen
+      - if:
+          - condition: template
+            value_template: "{{ gewaehlt | count > 0 }}"
+        then:
+          - action: media_player.turn_on
+            continue_on_error: true
+            target:
+              entity_id: "{{ gewaehlt }}"
+          - if:
+              - condition: template
+                value_template: "{{ uebrige | count > 0 }}"
+            then:
+              - action: media_player.turn_off
+                continue_on_error: true
+                target:
+                  entity_id: "{{ uebrige }}"
+      - action: media_player.volume_set
+        continue_on_error: true
+        target:
+          entity_id: media_player.itunes
+        data:
+          volume_level: "{{ pegel }}"
+      - if:
+          - condition: template
+            value_template: "{{ playlist | default('', true) != '' }}"
+        then:
+          - action: media_player.play_media
+            continue_on_error: true
+            target:
+              entity_id: media_player.itunes
+            data:
+              media_content_type: playlist
+              media_content_id: "{{ playlist }}"
+        else:
+          - action: media_player.media_play
+            continue_on_error: true
+            target:
+              entity_id: media_player.itunes
+      # Noch einmal, falls iTunes eben erst gestartet ist
+      - delay: "00:00:03"
+      - action: media_player.volume_set
+        target:
+          entity_id: media_player.itunes
+        data:
+          volume_level: "{{ pegel }}"
+
+  itunes_sleep_starten:
+    alias: iTunes Sleep starten
+    mode: restart
+    fields:
+      minuten:
+        description: Minuten bis zum Ausblenden
+        required: true
+        selector:
+          number:
+            min: 1
+            max: 240
+    sequence:
+      - action: script.itunes_sleep_abbrechen
+      - action: timer.start
+        target:
+          entity_id: timer.itunes_sleep
+        data:
+          duration: "{{ (minuten | float(30) * 60) | int }}"
+
+  itunes_sleep_abbrechen:
+    alias: iTunes Sleep abbrechen
+    mode: queued
+    sequence:
+      - action: timer.cancel
+        target:
+          entity_id: timer.itunes_sleep
+      - if:
+          - condition: state
+            entity_id: script.itunes_sleep_ausblenden
+            state: "on"
+        then:
+          - action: script.turn_off
+            target:
+              entity_id: script.itunes_sleep_ausblenden
+          - action: media_player.volume_set
+            target:
+              entity_id: media_player.itunes
+            data:
+              volume_level: "{{ states('input_number.itunes_sleep_lautstaerke') | float(30) / 100 }}"
+
+  # Wird in etwa einer Minute leiser, haelt an und stellt die alte Lautstaerke wieder her
+  itunes_sleep_ausblenden:
+    alias: iTunes ausblenden und anhalten
+    mode: single
+    sequence:
+      - condition: state
+        entity_id: media_player.itunes
+        state: playing
+      - variables:
+          schritte: 20
+          start: "{{ state_attr('media_player.itunes', 'volume_level') | float(0.3) }}"
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.itunes_sleep_lautstaerke
+        data:
+          value: "{{ (start * 100) | round }}"
+      - repeat:
+          while:
+            - condition: template
+              value_template: "{{ repeat.index <= schritte }}"
+            - condition: state
+              entity_id: media_player.itunes
+              state: playing
+          sequence:
+            - action: media_player.volume_set
+              target:
+                entity_id: media_player.itunes
+              data:
+                volume_level: "{{ (start * (1 - repeat.index / schritte)) | round(2) }}"
+            - delay:
+                seconds: 3
+      - action: media_player.media_pause
+        target:
+          entity_id: media_player.itunes
+      - delay:
+          seconds: 2
+      - action: media_player.volume_set
+        target:
+          entity_id: media_player.itunes
+        data:
+          volume_level: "{{ start }}"
+
+automation:
+  - id: itunes_timer_ausloesen
+    alias: iTunes Timer ausloesen
+    mode: queued
+    triggers:
+      - trigger: time_pattern
+        minutes: "/1"
+    variables:
+      alle: "{{ state_attr('sensor.itunes_timer', 'timers') | default([], true) }}"
+      faellig: >-
+        {% set ns = namespace(l=[]) %}
+        {% for t in alle if t.aktiv and t.zeit == now().strftime('%H:%M')
+           and (t.tage | count == 0 or now().weekday() in t.tage) %}
+        {% set ns.l = ns.l + [t] %}
+        {% endfor %}
+        {{ ns.l }}
+    conditions:
+      - condition: template
+        value_template: "{{ faellig | count > 0 }}"
+    actions:
+      # Einmalige Timer nach dem Ausloesen ausschalten
+      - if:
+          - condition: template
+            value_template: "{{ faellig | selectattr('tage', 'eq', []) | list | count > 0 }}"
+        then:
+          - action: script.itunes_timer_speichern
+            data:
+              timers: >-
+                {% set ids = faellig | selectattr('tage', 'eq', []) | map(attribute='id') | list %}
+                {% set ns = namespace(l=[]) %}
+                {% for t in alle %}
+                {% set ns.l = ns.l + [dict(t, aktiv=(t.aktiv and t.id not in ids))] %}
+                {% endfor %}
+                {{ ns.l }}
+      - action: script.itunes_abspielen
+        data:
+          playlist: "{{ faellig[0].playlist }}"
+          lautsprecher: "{{ faellig[0].lautsprecher }}"
+          lautstaerke: "{{ faellig[0].lautstaerke }}"
+
+  - id: itunes_sleep_ende
+    alias: iTunes Sleep Ende
+    mode: single
+    triggers:
+      - trigger: event
+        event_type: timer.finished
+        event_data:
+          entity_id: timer.itunes_sleep
+    actions:
+      - action: script.turn_on
+        target:
+          entity_id: script.itunes_sleep_ausblenden
