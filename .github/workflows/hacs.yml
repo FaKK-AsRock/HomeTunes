@@ -1,0 +1,12 @@
+name: HACS check
+on:
+  push:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  hacs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: hacs/action@main
+        with:
+          category: plugin
