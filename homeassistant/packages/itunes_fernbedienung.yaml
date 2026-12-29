@@ -1,4 +1,4 @@
-# Package iTunes-Fernbedienung 1.2.0
+# Package iTunes-Fernbedienung 1.3.0
 # Braucht: media_player.itunes (Host WINDOWS_IP). OwnTone ist nur noch der Rueckfall.
 sensor:
   - platform: rest
@@ -14,7 +14,7 @@ sensor:
 # Speichert die Timerliste der Karte. Ueberlebt einen Neustart von Home Assistant.
 # Ein Timer: id, zeit "07:00", tage (0 = Montag, leer = einmalig), playlist (Kennung,
 # leer = weiterspielen), titel, lautsprecher (Entitaeten, leer = wie zuletzt),
-# lautstaerke in Prozent, aktiv
+# lautstaerke in Prozent, dauer in Minuten (0 = ohne Ende, fehlt = 60), aktiv
 template:
   - triggers:
       - trigger: event
@@ -253,10 +253,21 @@ automation:
                 {% endfor %}
                 {{ ns.l }}
       - action: script.itunes_abspielen
+        continue_on_error: true
         data:
           playlist: "{{ faellig[0].playlist }}"
           lautsprecher: "{{ faellig[0].lautsprecher }}"
           lautstaerke: "{{ faellig[0].lautstaerke }}"
+      # Nach der Spieldauer ausblenden und anhalten, ueber denselben Weg wie Sleep
+      - variables:
+          dauer: "{{ faellig[0].dauer | default(60) | int(60) }}"
+      - if:
+          - condition: template
+            value_template: "{{ dauer > 0 }}"
+        then:
+          - action: script.itunes_sleep_starten
+            data:
+              minuten: "{{ dauer }}"
 
   - id: itunes_sleep_ende
     alias: iTunes Sleep Ende

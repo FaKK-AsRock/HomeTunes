@@ -132,6 +132,7 @@ The service starts with every Windows login, so the Windows user has to stay log
 |---|---|
 | `originalnamen: true` | shows playlist names exactly as in iTunes |
 | `lautsprecher: owntone` | uses OwnTone speakers instead of iTunes speakers |
+| `knopf: false` | hides the floating music button that appears on other pages while music plays |
 
 ## Troubleshooting
 

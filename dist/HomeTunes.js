@@ -1,6 +1,6 @@
-// iTunes-Fernbedienung 1.2.0, Karte fuer Home Assistant. Ablage: /config/www/
+// iTunes-Fernbedienung 1.4.0, Karte fuer Home Assistant. Ablage: /config/www/
 // Umlaute stehen als \u-Folgen im Text, damit die Datei reines ASCII bleibt.
-const VERSION = "1.2.0";
+const VERSION = "1.4.0";
 // Lautsprecher direkt in iTunes (nach dem Koppeln) oder ueber OwnTone
 const SPEAKERS = { itunes: /^(.*) AirTunes Speaker$/, owntone: /^OwnTone output \((.*)\)$/ };
 const TIMERS = "sensor.itunes_timer";
@@ -8,6 +8,9 @@ const SLEEP = "timer.itunes_sleep";
 const FADE = "script.itunes_sleep_ausblenden";
 const DAYS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
 const SLEEP_MINUTES = [15, 30, 45, 60, 90];
+// Spieldauer eines Timers, 0 = bis die Playlist endet
+const TIMER_MINUTES = [15, 30, 45, 60, 90, 120, 180, 0];
+const durationText = (minutes) => (minutes ? `${minutes} min` : "Ohne Ende");
 const CSS = `
 ha-card{padding:16px;display:grid;gap:16px}
 .now{display:flex;gap:14px;align-items:center;min-width:0}
@@ -83,6 +86,21 @@ const icon = (name) => {
   node.setAttribute("icon", name);
   return node;
 };
+
+// Karten, die gerade auf der Seite stehen. Dann braucht es den schwebenden Knopf nicht.
+const VISIBLE = new Set();
+const FLOAT_CONFIG = "itunes-fernbedienung-config";
+const FLOAT_AFTER_PAUSE = 5 * 60 * 1000;
+const FLOAT_CSS = `
+:host{--ha-card-border-width:0;--ha-card-box-shadow:none;--ha-card-border-radius:0}
+button{font:inherit;border:0;cursor:pointer;display:grid;place-items:center}
+button:focus-visible{outline:2px solid var(--primary-text-color);outline-offset:2px}
+.open{position:fixed;z-index:5;right:calc(16px + env(safe-area-inset-right));bottom:calc(88px + env(safe-area-inset-bottom));width:56px;height:56px;border-radius:50%;background:var(--primary-color);color:var(--text-primary-color,#fff);box-shadow:0 3px 10px rgba(0,0,0,.35)}
+dialog{position:fixed;inset:0 0 0 auto;margin:0;padding:0;border:0;box-sizing:border-box;width:min(100vw,440px);max-width:none;height:100dvh;max-height:none;overflow:auto;overscroll-behavior:contain;background:var(--ha-card-background,var(--card-background-color,#fff));color:var(--primary-text-color);box-shadow:0 0 24px rgba(0,0,0,.4);padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+.bar{position:sticky;top:0;z-index:1;display:flex;justify-content:space-between;align-items:center;padding:4px 4px 4px 16px;font-weight:600;background:inherit}
+.bar button{width:48px;height:48px;background:none;color:inherit;border-radius:50%}
+[hidden]{display:none!important}`;
 
 class ItunesFernbedienung extends HTMLElement {
   setConfig(config) {
@@ -368,8 +386,19 @@ class ItunesFernbedienung extends HTMLElement {
     if (running && !fading && this.isConnected) this._tick = setInterval(show, 1000);
   }
 
-  connectedCallback() { if (this._hass && this._ui) this._update(); }
-  disconnectedCallback() { clearInterval(this._tick); }
+  connectedCallback() {
+    if (!this.floating) {
+      VISIBLE.add(this);
+      // Der schwebende Knopf benutzt dieselben Einstellungen
+      localStorage.setItem(FLOAT_CONFIG, JSON.stringify(this._config || {}));
+    }
+    if (this._hass && this._ui) this._update();
+  }
+
+  disconnectedCallback() {
+    VISIBLE.delete(this);
+    clearInterval(this._tick);
+  }
 
   _timerList() {
     const list = this._hass.states[TIMERS]?.attributes.timers;
@@ -399,7 +428,7 @@ class ItunesFernbedienung extends HTMLElement {
     ui.timers.replaceChildren(...list.map((t) => {
       const names = t.lautsprecher.map((id) => outputs.find((z) => z.id === id)?.name || id.replace(/^media_player\.(owntone_output_)?|_airtunes_speaker$/g, ""));
       const info = [this._dayText(t.tage), t.playlist ? tidy(t.titel).text : "Weiterspielen",
-        names.join(", ") || "Lautsprecher wie zuletzt", `${t.lautstaerke} %`].join(" \u00b7 ");
+        names.join(", ") || "Lautsprecher wie zuletzt", `${t.lautstaerke} %`, durationText(t.dauer ?? 60)].join(" \u00b7 ");
       const open = el("button", { className: "open", title: info, onclick: () => this._edit({ ...t }) },
         el("strong", { textContent: t.zeit }), el("span", { textContent: info }));
       const toggle = el("button", { className: "switch", textContent: t.aktiv ? "Ein" : "Aus", onclick: () =>
@@ -418,7 +447,7 @@ class ItunesFernbedienung extends HTMLElement {
     this._edit({
       id: `t${Date.now()}`, zeit: "07:00", tage: [0, 1, 2, 3, 4], playlist: now?.id || "", titel: now?.title || "",
       lautsprecher: this._outputs().filter((z) => z.state.state === "on").map((z) => z.id),
-      lautstaerke: Math.max(1, Math.round((attr.volume_level || 0.3) * 100)), aktiv: true,
+      lautstaerke: Math.max(1, Math.round((attr.volume_level || 0.3) * 100)), dauer: 60, aktiv: true,
     });
   }
 
@@ -461,12 +490,15 @@ class ItunesFernbedienung extends HTMLElement {
     volume.input.value = draft.lautstaerke;
     volume.pct.textContent = `${draft.lautstaerke} %`;
 
+    const duration = el("select", {}, ...TIMER_MINUTES.map((m) => el("option", { value: m, textContent: durationText(m) })));
+    duration.value = draft.dauer ?? 60;
+
     const close = () => { box.hidden = true; this._ui.newTimer.hidden = false; };
     const save = () => {
       if (!time.value) { time.focus(); return; }
       const timer = { ...draft, zeit: time.value.slice(0, 5), tage: draft.tage.sort(), playlist: select.value,
         titel: all.find((p) => p.id === select.value)?.title || (select.value ? draft.titel : ""),
-        lautstaerke: Number(volume.input.value), aktiv: true };
+        lautstaerke: Number(volume.input.value), dauer: Number(duration.value), aktiv: true };
       this._saveTimers([...this._timerList().filter((t) => t.id !== draft.id), timer]);
       close();
     };
@@ -477,6 +509,7 @@ class ItunesFernbedienung extends HTMLElement {
       el("label", {}, "Playlist", select),
       el("div", {}, "Lautsprecher (keiner = wie zuletzt)", el("div", { className: "chips" }, ...outputs.map((z) => chip(z.name, draft.lautsprecher, z.id)))),
       el("div", {}, "Lautst\u00e4rke", el("div", { className: "row" }, volume.input, volume.pct)),
+      el("label", {}, "Spieldauer, danach ausblenden", duration),
       el("div", { className: "chips" }, el("button", { className: "primary", textContent: "Speichern", onclick: save }),
         el("button", { textContent: "Abbrechen", onclick: close }),
         ...(known ? [el("button", { className: "danger", textContent: "L\u00f6schen", onclick: remove })] : [])));
@@ -486,5 +519,57 @@ class ItunesFernbedienung extends HTMLElement {
 }
 
 if (!customElements.get("itunes-fernbedienung")) customElements.define("itunes-fernbedienung", ItunesFernbedienung);
+
+// Schwebender Knopf auf jeder Seite, solange Musik laeuft. Abschalten: knopf: false in der Karte.
+class ItunesFernbedienungKnopf extends HTMLElement {
+  connectedCallback() {
+    if (this.shadowRoot) return;
+    this._open = el("button", { className: "open", title: "Musik steuern", hidden: true, onclick: () => this._show() }, icon("mdi:music"));
+    this._open.setAttribute("aria-label", "Musik steuern");
+    const close = el("button", { title: "Schlie\u00dfen", onclick: () => this._dialog.close() }, icon("mdi:close"));
+    close.setAttribute("aria-label", "Schlie\u00dfen");
+    this._body = el("div");
+    this._dialog = el("dialog", {}, el("div", { className: "bar" }, "Musik", close), this._body);
+    this._dialog.setAttribute("aria-label", "Musik steuern");
+    this._dialog.addEventListener("click", (event) => { if (event.target === this._dialog) this._dialog.close(); });
+    this._dialog.addEventListener("close", () => { this._card = null; this._body.replaceChildren(); this._check(); });
+    this.attachShadow({ mode: "open" }).append(el("style", { textContent: FLOAT_CSS }), this._open, this._dialog);
+    setInterval(() => this._check(), 1000);
+    this._check();
+  }
+
+  _settings() {
+    try { return JSON.parse(localStorage.getItem(FLOAT_CONFIG)) || {}; } catch { return {}; }
+  }
+
+  _check() {
+    const hass = document.querySelector("home-assistant")?.hass;
+    if (!hass?.states) return;
+    if (this._card && this._card._hass !== hass) this._card.hass = hass;
+    const config = this._settings();
+    if (hass.states[config.player || "media_player.itunes"]?.state === "playing") this._playedAt = Date.now();
+    // Nach einer Pause noch kurz stehen lassen, damit man weiterspielen kann
+    const recent = Date.now() - (this._playedAt || 0) < FLOAT_AFTER_PAUSE;
+    this._open.hidden = config.knopf === false || !recent || VISIBLE.size > 0 || this._dialog.open;
+  }
+
+  _show() {
+    const hass = document.querySelector("home-assistant")?.hass;
+    if (!hass) return;
+    const card = document.createElement("itunes-fernbedienung");
+    card.floating = true;
+    card.setConfig(this._settings());
+    card.hass = hass;
+    this._card = card;
+    this._body.replaceChildren(card);
+    this._dialog.showModal();
+    this._check();
+  }
+}
+if (!customElements.get("itunes-fernbedienung-knopf")) {
+  customElements.define("itunes-fernbedienung-knopf", ItunesFernbedienungKnopf);
+  document.body.append(document.createElement("itunes-fernbedienung-knopf"));
+}
+
 window.customCards = window.customCards || [];
 window.customCards.push({ type: "itunes-fernbedienung", name: "iTunes-Fernbedienung", description: `Playlists, Lautsprecher und Lautstaerke (${VERSION})` });
