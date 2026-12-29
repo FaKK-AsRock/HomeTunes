@@ -116,10 +116,13 @@ The service starts with every Windows login, so the Windows user has to stay log
    ```
 
 3. Replace `WINDOWS_IP` in `itunes_fernbedienung.yaml` (two places) and put the file into `/config/packages/`.
-4. Put `itunes-fernbedienung.js` into `/config/www/`. Mind the hyphen in the name.
-5. Restart Home Assistant.
-6. Go to Settings > Dashboards > three dots > Resources and add `/local/itunes-fernbedienung.js?v=1` as a JavaScript module. When you update the file later, only raise the number, so browsers load the new version.
-7. Add a "Manual" card to your dashboard:
+4. Restart Home Assistant.
+5. Install the card, either way:
+   - **With [HACS](https://hacs.xyz/):** three dots > Custom repositories, paste the address of this repository, type "Dashboard". Then download HomeTunes.
+   - **By hand:** put `dist/HomeTunes.js` into `/config/www/`. Under Settings > Dashboards > three dots > Resources, add `/local/HomeTunes.js?v=1` as a JavaScript module. When you update the file later, only raise the number, so browsers load the new version.
+
+   HACS installs only the card. The Windows service and the package always have to be set up by hand.
+6. Add a "Manual" card to your dashboard:
 
    ```yaml
    type: custom:itunes-fernbedienung
